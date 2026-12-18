@@ -12,7 +12,8 @@ cat > "$HOME/.local/bin/lexicon" <<LAUNCH
 cd "$DEST" && exec /usr/bin/python3 -m lexicon "\$@"
 LAUNCH
 chmod +x "$HOME/.local/bin/lexicon"
-cp "$SRC/share/app.lexicon.Lexicon.desktop" "$HOME/.local/share/applications/"
+# absolute Exec: the GNOME session PATH does not include ~/.local/bin
+sed "s|^Exec=.*|Exec=$HOME/.local/bin/lexicon|" "$SRC/share/app.lexicon.Lexicon.desktop" > "$HOME/.local/share/applications/app.lexicon.Lexicon.desktop"
 cp "$SRC/share/app.lexicon.Lexicon.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/"
 update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 gtk-update-icon-cache -q "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
