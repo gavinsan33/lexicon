@@ -21,6 +21,9 @@ def clean(text: str) -> str:
     return " ".join(text.lower().replace("’", "'").replace("-", " ").split())
 
 
+COMMONS = "https://upload.wikimedia.org/wikipedia/commons/"
+
+
 @dataclass
 class Sense:
     pos: str
@@ -32,6 +35,7 @@ class Sense:
     antonyms: list[str] = field(default_factory=list)
     head: str = ""   # e.g. "cheval m (plural chevaux)" — on the first sense of a part of speech
     ipa: str = ""
+    audio: list[list[str]] = field(default_factory=list)  # [commons path, label]
 
 
 @dataclass
@@ -40,6 +44,16 @@ class Entry:
     word: str
     etymology: str
     senses: list[Sense]
+
+    def audio(self) -> list[list[str]]:
+        """Distinct recordings across all parts of speech: [url, label]."""
+        out, seen = [], set()
+        for s in self.senses:
+            for path, label in s.audio:
+                if path not in seen:
+                    seen.add(path)
+                    out.append([COMMONS + path, label])
+        return out[:4]
 
     def groups(self) -> list[tuple[str, list[Sense]]]:
         out: list[tuple[str, list[Sense]]] = []
@@ -115,7 +129,7 @@ class Dictionary:
         for pos, num, gloss, data in rows:
             d = json.loads(data)
             senses.append(Sense(pos, num, gloss, d.get("tags", []), d.get("ex", []), d.get("syn", []),
-                                d.get("ant", []), d.get("head", ""), d.get("ipa", "")))
+                                d.get("ant", []), d.get("head", ""), d.get("ipa", ""), d.get("audio", [])))
         etym = self.con.execute("SELECT etym FROM entries WHERE id=?", (index,)).fetchone()[0]
         return Entry(index, self.words[index], etym or "", senses)
 

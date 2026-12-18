@@ -8,7 +8,9 @@ built from English Wiktionary.
 - Instant search-as-you-type; accent-insensitive (`etre` → être); typo suggestions
 - Conjugations and inflections resolve to their base word: `allait` → *aller*, `chevaux` → *cheval*
 - IPA, gender/plural, usage tags, bilingual example sentences, synonyms, etymology
-- ~98k headwords and ~280k inflected forms; no network access at runtime
+- Pronunciation audio from Wiktionary (regional recordings, e.g. France / Canada). This is the only
+  online feature: a clip is downloaded on first play, cached in `~/.cache/lexicon/audio`, and then replays offline
+- ~98k headwords and ~280k inflected forms; no network access needed for definitions
 
 ## Install (Fedora, no root)
     git clone https://github.com/gavinsan33/lexicon && cd lexicon

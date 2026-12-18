@@ -1,8 +1,12 @@
+import hashlib
 import json
 import os
 import random
+import shutil
 import sys
+import threading
 import urllib.parse
+import urllib.request
 from pathlib import Path
 
 import gi
@@ -17,6 +21,9 @@ from .db import Dictionary  # noqa: E402
 APP_ID = "app.lexicon.Lexicon"
 BASE = Path(__file__).resolve().parent
 NONE = Gtk.INVALID_LIST_POSITION
+ROW_H = 32  # fixed index row height: lets us compute scroll positions exactly
+AUDIO_CACHE = Path(GLib.get_user_cache_dir()) / "lexicon" / "audio"
+USER_AGENT = "Lexicon-dictionary/1.0 (offline dictionary app)"
 
 
 def find_db() -> str:
@@ -87,9 +94,10 @@ class LexiconWindow(Adw.ApplicationWindow):
         self.selection.connect("notify::selected", self.on_selected)
         fac = Gtk.SignalListItemFactory()
         fac.connect("setup", lambda f, li: li.set_child(
-            Gtk.Label(xalign=0, ellipsize=3, css_classes=["index-row"])))
+            Gtk.Label(xalign=0, ellipsize=3, height_request=ROW_H, css_classes=["index-row"])))
         fac.connect("bind", lambda f, li: li.get_child().set_label(li.get_item().get_string()))
-        self.index_view = Gtk.ListView(model=self.selection, factory=fac, single_click_activate=False)
+        self.index_view = Gtk.ListView(model=self.selection, factory=fac, single_click_activate=False,
+                                  css_classes=["index-list"])
         self.index_scroll = Gtk.ScrolledWindow(child=self.index_view, vexpand=True)
 
         side = Adw.ToolbarView()
@@ -128,7 +136,10 @@ class LexiconWindow(Adw.ApplicationWindow):
         bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 640sp"))
         bp.add_setter(self.split, "collapsed", True)
         self.add_breakpoint(bp)
-        self.set_content(self.split)
+        self.toasts = Adw.ToastOverlay(child=self.split)
+        self.set_content(self.toasts)
+        self._player = None
+        self._center_src = 0
 
         for name, cb in [("back", self.back), ("forward", self.forward),
                          ("prev", lambda *_: self.step(-1)), ("next", lambda *_: self.step(1)),
@@ -179,17 +190,26 @@ class LexiconWindow(Adw.ApplicationWindow):
         self.split.set_show_content(True)
 
     def center(self, idx):
-        """Scroll the index so `idx` sits mid-column, like a dictionary falling open."""
-        self.index_view.scroll_to(idx, Gtk.ListScrollFlags.NONE, None)
-        GLib.idle_add(self._center_idle, idx)
+        """Put `idx` in the middle of the index column, like a dictionary falling open.
+        Rows have a fixed height, so the scroll offset is computed exactly and applied
+        directly (re-applied a few times while GTK finishes laying the list out)."""
+        self._center_target = idx
+        if self._center_src:
+            GLib.source_remove(self._center_src)
+        self._center_tries = 0
+        self._center_src = GLib.timeout_add(0, self._center_tick)
 
-    def _center_idle(self, idx):
-        child = self.index_view.get_first_child()
-        h = (child.get_height() if child else 0) or self._row_h or 34
-        self._row_h = h
+    def _center_tick(self):
         adj = self.index_scroll.get_vadjustment()
-        v = idx * h - (adj.get_page_size() - h) / 2
-        adj.set_value(max(0, min(v, adj.get_upper() - adj.get_page_size())))
+        page = adj.get_page_size()
+        if page > 0:
+            v = self._center_target * ROW_H - (page - ROW_H) / 2
+            adj.set_value(max(0, min(v, max(0, adj.get_upper() - page))))
+        self._center_tries += 1
+        if self._center_tries < 4:
+            self._center_src = GLib.timeout_add(60, self._center_tick)
+        else:
+            self._center_src = 0
         return False
 
     def step(self, delta):
@@ -214,7 +234,7 @@ class LexiconWindow(Adw.ApplicationWindow):
     def on_selected(self, sel, _p):
         if self._busy or sel.get_selected() == NONE:
             return
-        self.goto(sel.get_selected(), center=False)
+        self.goto(sel.get_selected())
 
     # ---- searching
     def on_search_changed(self, entry):
@@ -328,7 +348,18 @@ class LexiconWindow(Adw.ApplicationWindow):
                            xalign=0, css_classes=["eyebrow"]))
         p.append(self._label(e.word, ["headword"]))
         if note:
-            p.append(Gtk.Label(label=note, xalign=0, css_classes=["dim-label"], margin_top=4))
+            p.append(Gtk.Label(label=note, xalign=0, wrap=True, css_classes=["dim-label"], margin_top=4))
+        audio = e.audio()
+        if audio:
+            fb = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=False, margin_top=10,
+                             max_children_per_line=4, column_spacing=6, row_spacing=6, halign=Gtk.Align.START)
+            for url, label in audio:
+                btn = Gtk.Button(child=Adw.ButtonContent(icon_name="audio-volume-high-symbolic",
+                                                         label=label or "Listen"),
+                                 css_classes=["pill"], tooltip_text="Play pronunciation (needs internet the first time)")
+                btn.connect("clicked", lambda b, u=url: self.play_audio(u, b))
+                fb.append(btn)
+            p.append(fb)
         for pos, senses in e.groups():
             hd = Gtk.Box(spacing=10, margin_top=18, margin_bottom=6)
             hd.append(Gtk.Label(label=pos, xalign=0, css_classes=["pos"]))
@@ -376,6 +407,48 @@ class LexiconWindow(Adw.ApplicationWindow):
                 row.connect("activated", lambda _r, i=i: self.goto(i))
             lb.append(row)
         self.page.append(lb)
+
+    # ---- pronunciation audio (the only online feature; clips are cached afterwards)
+    def toast(self, msg):
+        self.toasts.add_toast(Adw.Toast.new(msg))
+
+    def play_audio(self, url, btn):
+        path = AUDIO_CACHE / (hashlib.sha1(url.encode()).hexdigest() + ".ogg")
+        if path.exists():
+            return self._play_file(path)
+        btn.set_sensitive(False)
+
+        def work():
+            err = None
+            try:
+                AUDIO_CACHE.mkdir(parents=True, exist_ok=True)
+                req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    data = r.read()
+                tmp = path.with_suffix(".part")
+                tmp.write_bytes(data)
+                tmp.rename(path)
+            except Exception as ex:  # offline, DNS failure, HTTP error...
+                err = ex
+            GLib.idle_add(done, err)
+
+        def done(err):
+            btn.set_sensitive(True)
+            if err:
+                self.toast("Pronunciation audio needs an internet connection")
+            else:
+                self._play_file(path)
+            return False
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _play_file(self, path):
+        player = shutil.which("pw-play") or shutil.which("paplay")
+        if not player:
+            return self.toast("No audio player found — install pipewire-utils")
+        if self._player:
+            self._player.force_exit()
+        self._player = Gio.Subprocess.new([player, str(path)], Gio.SubprocessFlags.NONE)
 
     def show_shortcuts(self, *_):
         d = Adw.AlertDialog(heading="Keyboard Shortcuts", body=(

@@ -19,6 +19,7 @@ POS_NAME = {"adj": "adjective", "adv": "adverb", "intj": "interjection", "prep":
             "num": "numeral", "prep_phrase": "prepositional phrase"}
 RANK = {n: i for i, n in enumerate(["noun", "verb", "adjective", "adverb", "pronoun", "preposition",
                                     "conjunction", "determiner", "interjection", "proper noun"])}
+COMMONS = "https://upload.wikimedia.org/wikipedia/commons/"
 HIDE_TAGS = {"form-of", "alt-of", "no-gloss", "masculine", "feminine", "error-unrecognized-form"}
 
 
@@ -67,13 +68,22 @@ def main():
             e = entries.setdefault(word, {"senses": [], "etym": [], "n": defaultdict(int)})
             head = (j.get("head_templates") or [{}])[0].get("expansion", "")
             ipa = next((x["ipa"] for x in j.get("sounds", []) if x.get("ipa")), "")
+            audio, seen = [], set()
+            for x in j.get("sounds", []):
+                u = x.get("ogg_url") or ""
+                if u.startswith(COMMONS):
+                    label = ", ".join(x.get("tags", []) + ([x["note"]] if x.get("note") else []))
+                    if label not in seen or not label:
+                        seen.add(label)
+                        audio.append([u[len(COMMONS):], label])
+            audio = audio[:3]
             syn = [x["word"] for x in j.get("synonyms", []) if x.get("word")][:8]
             ant = [x["word"] for x in j.get("antonyms", []) if x.get("word")][:8]
             for k, (gloss, tags, ex) in enumerate(real):
                 e["n"][pos] += 1
                 d = {"tags": tags, "ex": ex}
                 if k == 0:
-                    d.update(head=head, ipa=ipa, syn=syn, ant=ant)
+                    d.update(head=head, ipa=ipa, syn=syn, ant=ant, audio=audio)
                 e["senses"].append((RANK.get(pos, 99), len(e["senses"]), pos, e["n"][pos], gloss, d))
             et = (j.get("etymology_text") or "").strip()
             if et and et not in e["etym"] and len(e["etym"]) < 2:

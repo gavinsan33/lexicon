@@ -9,5 +9,6 @@
 .nearby-title { font-weight: 700; font-size: 13px; opacity: .7; margin-top: 28px; }
 row.current-word { background: alpha(@accent_bg_color, .14); }
 row.current-word .title { font-weight: 800; }
-.index-row { padding: 6px 14px; }
+.index-row { padding: 0 14px; }
+.index-list > row { padding: 0; min-height: 0; }
 .pos-sub { opacity: .6; font-size: 13px; }
