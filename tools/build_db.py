@@ -48,6 +48,8 @@ def main():
         for line in f:
             j = json.loads(line)
             word, pos = j["word"], POS_NAME.get(j["pos"], j["pos"])
+            if not word[0].isalpha() or "+" in word:
+                continue  # drop numbers, symbols, Braille, leading-hyphen suffixes
             real = []
             for s in j.get("senses", []):
                 gl, tags = s.get("glosses"), s.get("tags", [])
