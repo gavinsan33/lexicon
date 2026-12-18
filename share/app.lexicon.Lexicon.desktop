@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Lexicon
+GenericName=Dictionary
+Comment=Offline dictionary with alphabetical browsing
+Exec=lexicon
+Icon=app.lexicon.Lexicon
+Categories=Office;Dictionary;Education;GTK;GNOME;
+Keywords=dictionary;words;definition;thesaurus;synonym;
+StartupNotify=true
+StartupWMClass=app.lexicon.Lexicon

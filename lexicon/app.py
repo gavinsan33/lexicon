@@ -1,0 +1,427 @@
+import json
+import os
+import random
+import sys
+import urllib.parse
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
+
+from . import __version__  # noqa: E402
+from .db import Dictionary  # noqa: E402
+
+APP_ID = "app.lexicon.Lexicon"
+BASE = Path(__file__).resolve().parent
+NONE = Gtk.INVALID_LIST_POSITION
+
+
+def find_db() -> str:
+    cands = [os.environ.get("LEXICON_DB"), BASE.parent / "data" / "lexicon.db",
+             Path.home() / ".local/share/lexicon/data/lexicon.db", "/usr/share/lexicon/lexicon.db"]
+    for c in cands:
+        if c and Path(c).exists():
+            return str(c)
+    sys.exit("lexicon.db not found. Run tools/build_db.py first.")
+
+
+STATE = Path(GLib.get_user_state_dir()) / "lexicon" / "state.json"
+
+
+class IndexModel(GObject.GObject, Gio.ListModel):
+    """Virtual list over every headword: rows are created only when scrolled to."""
+
+    def __init__(self, words):
+        super().__init__()
+        self.words = words
+
+    def do_get_item_type(self):
+        return Gtk.StringObject
+
+    def do_get_n_items(self):
+        return len(self.words)
+
+    def do_get_item(self, i):
+        return Gtk.StringObject.new(self.words[i]) if 0 <= i < len(self.words) else None
+
+
+def esc(s):
+    return GLib.markup_escape_text(s)
+
+
+def links(words):
+    return ", ".join(
+        f'<a href="w:{urllib.parse.quote(w)}" title="{esc(w)}">{esc(w)}</a>' for w in words)
+
+
+class LexiconWindow(Adw.ApplicationWindow):
+    def __init__(self, app, d: Dictionary):
+        super().__init__(application=app, title="Lexicon")
+        self.d = d
+        self._committed = None
+        self.hist, self.hpos, self.cur, self._busy, self._row_h = [], -1, None, False, 0
+        st = self._load_state()
+        self.set_default_size(st.get("w", 1000), st.get("h", 700))
+
+        # ---- sidebar: search + alphabetical index
+        self.search = Gtk.SearchEntry(placeholder_text="Search French words", hexpand=True)
+        self.search.set_key_capture_widget(self)
+        self.search.connect("search-changed", self.on_search_changed)
+        self.search.connect("activate", self.on_activate)
+        kc = Gtk.EventControllerKey()
+        kc.connect("key-pressed", self.on_search_key)
+        self.search.add_controller(kc)
+
+        az = Gtk.MenuButton(icon_name="view-list-symbolic", tooltip_text="Jump to letter",
+                            popover=self._letter_popover())
+        bar = Gtk.Box(spacing=6, margin_start=12, margin_end=12, margin_top=6, margin_bottom=8)
+        bar.append(self.search)
+        bar.append(az)
+
+        self.model = IndexModel(d.words)
+        self.selection = Gtk.SingleSelection(model=self.model, autoselect=False, can_unselect=True)
+        self.selection.set_selected(NONE)
+        self.selection.connect("notify::selected", self.on_selected)
+        fac = Gtk.SignalListItemFactory()
+        fac.connect("setup", lambda f, li: li.set_child(
+            Gtk.Label(xalign=0, ellipsize=3, css_classes=["index-row"])))
+        fac.connect("bind", lambda f, li: li.get_child().set_label(li.get_item().get_string()))
+        self.index_view = Gtk.ListView(model=self.selection, factory=fac, single_click_activate=False)
+        self.index_scroll = Gtk.ScrolledWindow(child=self.index_view, vexpand=True)
+
+        side = Adw.ToolbarView()
+        sh = Adw.HeaderBar()
+        sh.set_title_widget(Adw.WindowTitle(title="Lexicon", subtitle="French → English"))
+        side.add_top_bar(sh)
+        side.add_top_bar(bar)
+        side.set_content(self.index_scroll)
+        side_page = Adw.NavigationPage(title="Index", child=side)
+
+        # ---- content
+        self.page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_top=28, margin_bottom=40,
+                            margin_start=24, margin_end=24)
+        clamp = Adw.Clamp(maximum_size=720, child=self.page)
+        self.content_scroll = Gtk.ScrolledWindow(child=clamp, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+
+        ch = Adw.HeaderBar()
+        self.btn_back = Gtk.Button(icon_name="go-previous-symbolic", action_name="win.back", tooltip_text="Back (Alt+←)")
+        self.btn_fwd = Gtk.Button(icon_name="go-next-symbolic", action_name="win.forward", tooltip_text="Forward (Alt+→)")
+        ch.pack_start(self.btn_back)
+        ch.pack_start(self.btn_fwd)
+        menu = Gio.Menu()
+        menu.append("Random Word", "win.random")
+        menu.append("Keyboard Shortcuts", "win.shortcuts")
+        menu.append("About Lexicon", "app.about")
+        ch.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, primary=True))
+        ch.pack_end(Gtk.Button(icon_name="go-down-symbolic", action_name="win.next", tooltip_text="Next word (Ctrl+↓)"))
+        ch.pack_end(Gtk.Button(icon_name="go-up-symbolic", action_name="win.prev", tooltip_text="Previous word (Ctrl+↑)"))
+        cv = Adw.ToolbarView(content=self.content_scroll)
+        cv.add_top_bar(ch)
+        content_page = Adw.NavigationPage(title="Definition", child=cv)
+
+        self.split = Adw.NavigationSplitView(sidebar=side_page, content=content_page,
+                                             min_sidebar_width=260, max_sidebar_width=340,
+                                             sidebar_width_fraction=0.3)
+        bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 640sp"))
+        bp.add_setter(self.split, "collapsed", True)
+        self.add_breakpoint(bp)
+        self.set_content(self.split)
+
+        for name, cb in [("back", self.back), ("forward", self.forward),
+                         ("prev", lambda *_: self.step(-1)), ("next", lambda *_: self.step(1)),
+                         ("random", lambda *_: self.goto(random.randrange(len(d)))),
+                         ("focus-search", lambda *_: (self.split.set_show_content(False),
+                                                      self.search.grab_focus())),
+                         ("shortcuts", self.show_shortcuts)]:
+            a = Gio.SimpleAction.new(name, None)
+            a.connect("activate", cb)
+            self.add_action(a)
+        self.connect("close-request", self.on_close)
+
+        last = st.get("last")
+        if isinstance(last, int) and 0 <= last < len(d):
+            self.goto(last)
+        else:
+            self.show_welcome()
+        self._update_nav()
+        self.search.grab_focus()
+
+    # ---- state
+    def _load_state(self):
+        try:
+            return json.loads(STATE.read_text())
+        except Exception:
+            return {}
+
+    def on_close(self, *_):
+        STATE.parent.mkdir(parents=True, exist_ok=True)
+        STATE.write_text(json.dumps({"w": self.get_width(), "h": self.get_height(), "last": self.cur}))
+        return False
+
+    # ---- navigation
+    def goto(self, idx, push=True, note=None, center=True):
+        idx = max(0, min(idx, len(self.d) - 1))
+        self._busy = True
+        self.selection.set_selected(idx)
+        self._busy = False
+        if center:
+            self.center(idx)
+        self.cur = idx
+        self.show_entry(idx, note)
+        if push and (self.hpos < 0 or self.hist[self.hpos] != idx):
+            del self.hist[self.hpos + 1:]
+            self.hist.append(idx)
+            self.hpos = len(self.hist) - 1
+        self._update_nav()
+        self.split.set_show_content(True)
+
+    def center(self, idx):
+        """Scroll the index so `idx` sits mid-column, like a dictionary falling open."""
+        self.index_view.scroll_to(idx, Gtk.ListScrollFlags.NONE, None)
+        GLib.idle_add(self._center_idle, idx)
+
+    def _center_idle(self, idx):
+        child = self.index_view.get_first_child()
+        h = (child.get_height() if child else 0) or self._row_h or 34
+        self._row_h = h
+        adj = self.index_scroll.get_vadjustment()
+        v = idx * h - (adj.get_page_size() - h) / 2
+        adj.set_value(max(0, min(v, adj.get_upper() - adj.get_page_size())))
+        return False
+
+    def step(self, delta):
+        if self.cur is not None:
+            self.goto(self.cur + delta)
+
+    def back(self, *_):
+        if self.hpos > 0:
+            self.hpos -= 1
+            self.goto(self.hist[self.hpos], push=False)
+
+    def forward(self, *_):
+        if self.hpos < len(self.hist) - 1:
+            self.hpos += 1
+            self.goto(self.hist[self.hpos], push=False)
+
+    def _update_nav(self):
+        for n, ok in [("back", self.hpos > 0), ("forward", self.hpos < len(self.hist) - 1),
+                      ("prev", bool(self.cur)), ("next", self.cur is not None and self.cur < len(self.d) - 1)]:
+            self.lookup_action(n).set_enabled(ok)
+
+    def on_selected(self, sel, _p):
+        if self._busy or sel.get_selected() == NONE:
+            return
+        self.goto(sel.get_selected(), center=False)
+
+    # ---- searching
+    def on_search_changed(self, entry):
+        q = entry.get_text().strip()
+        if not q or q == self._committed:
+            return
+        self._committed = None
+        hit = self.d.lookup(q)
+        i = hit[0] if hit else None
+        if i is None:
+            i = self.d.prefix_index(q)
+            if not self.d.has_prefix(q, i):
+                self._busy = True
+                self.selection.set_selected(NONE)
+                self._busy = False
+                self.center(i)
+                self.cur = None
+                self.show_missing(q)
+                return
+        self.goto(i, push=False, note=hit[1] if hit else None)
+
+    def on_activate(self, entry):
+        q = entry.get_text().strip()
+        if not q:
+            return
+        self._committed = q
+        r = self.d.lookup(q)
+        if r:
+            self.goto(r[0], note=r[1])
+        else:
+            i = self.d.prefix_index(q)
+            if self.d.has_prefix(q, i):
+                self.goto(i)
+            else:
+                self.show_missing(q)
+        entry.select_region(0, -1)
+
+    def on_search_key(self, _c, keyval, _kc, state):
+        moves = {Gdk.KEY_Down: 1, Gdk.KEY_Up: -1, Gdk.KEY_Page_Down: 12, Gdk.KEY_Page_Up: -12}
+        if keyval in moves:
+            if self.cur is None:
+                self.cur = self.d.prefix_index(self.search.get_text())
+                self.goto(self.cur, push=False)
+            else:
+                self.goto(self.cur + moves[keyval], push=False)
+            return True
+        return False
+
+    def _letter_popover(self):
+        grid = Gtk.Grid(row_spacing=4, column_spacing=4, margin_top=8, margin_bottom=8,
+                        margin_start=8, margin_end=8)
+        for n, ch in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+            b = Gtk.Button(label=ch, css_classes=["flat"])
+            b.connect("clicked", lambda _b, c=ch: (pop.popdown(), self.goto(self.d.letter_index(c))))
+            grid.attach(b, n % 6, n // 6, 1, 1)
+        pop = Gtk.Popover(child=grid)
+        return pop
+
+    # ---- rendering
+    def _clear(self):
+        while (c := self.page.get_first_child()):
+            self.page.remove(c)
+        self.content_scroll.get_vadjustment().set_value(0)
+
+    def show_welcome(self):
+        self._clear()
+        sp = Adw.StatusPage(icon_name="accessories-dictionary-symbolic", title="Lexicon",
+                            description=f"French → English · {len(self.d):,} words, fully offline.\nStart typing to search.")
+        b = Gtk.Button(label="Random Word", halign=Gtk.Align.CENTER, css_classes=["pill", "suggested-action"],
+                       action_name="win.random")
+        sp.set_child(b)
+        self.page.append(sp)
+
+    def show_missing(self, q):
+        self._clear()
+        sp = Adw.StatusPage(icon_name="system-search-symbolic", title=f"No entry for “{q}”",
+                            description="The index on the left is open at the nearest alphabetical position.")
+        sugg = self.d.suggest(q)
+        if sugg:
+            fb = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, halign=Gtk.Align.CENTER,
+                             max_children_per_line=4, homogeneous=False)
+            for i in sugg:
+                b = Gtk.Button(label=self.d.words[i], css_classes=["pill"])
+                b.connect("clicked", lambda _b, i=i: self.goto(i))
+                fb.append(b)
+            sp.set_child(fb)
+            sp.set_description("Did you mean one of these?")
+        self.page.append(sp)
+
+    def on_link(self, _label, uri):
+        if uri.startswith("w:"):
+            w = urllib.parse.unquote(uri[2:])
+            r = self.d.lookup(w)
+            if r:
+                self.goto(r[0], note=r[1])
+            return True
+        return False
+
+    def _label(self, text, classes=(), markup=False, **kw):
+        l = Gtk.Label(wrap=True, wrap_mode=2, xalign=0, selectable=True, css_classes=list(classes), **kw)
+        (l.set_markup if markup else l.set_label)(text)
+        if markup:
+            l.connect("activate-link", self.on_link)
+        return l
+
+    def show_entry(self, idx, note=None):
+        e = self.d.entry(idx)
+        self._clear()
+        p = self.page
+        p.append(Gtk.Label(label=f"{e.word[0].upper()} · entry {idx + 1:,} of {len(self.d):,}",
+                           xalign=0, css_classes=["eyebrow"]))
+        p.append(self._label(e.word, ["headword"]))
+        if note:
+            p.append(Gtk.Label(label=note, xalign=0, css_classes=["dim-label"], margin_top=4))
+        for pos, senses in e.groups():
+            hd = Gtk.Box(spacing=10, margin_top=18, margin_bottom=6)
+            hd.append(Gtk.Label(label=pos, xalign=0, css_classes=["pos"]))
+            first = senses[0]
+            sub = "  ".join(x for x in (first.head, first.ipa) if x)
+            if sub:
+                hd.append(Gtk.Label(label=sub, xalign=0, valign=Gtk.Align.END, wrap=True, selectable=True,
+                                    css_classes=["pos-sub"]))
+            p.append(hd)
+            for s in senses:
+                col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True)
+                tags = f'<i><span alpha="60%">({esc(", ".join(s.tags))})</span></i> ' if s.tags else ""
+                col.append(self._label(tags + esc(s.gloss), ["gloss"], markup=True))
+                for fr, en in s.examples:
+                    col.append(self._label(f"<i>{esc(fr)}</i>" + (f'\n<span alpha="60%">{esc(en)}</span>' if en else ""),
+                                           ["example"], markup=True))
+                for title, ws in (("synonyms", s.synonyms), ("antonyms", s.antonyms)):
+                    if ws:
+                        col.append(self._label(f'<span alpha="55%">{title}</span>  {links(ws)}',
+                                               ["meta"], markup=True))
+                row = Gtk.Box(spacing=10, margin_bottom=12, valign=Gtk.Align.START)
+                row.append(Gtk.Label(label=f"{s.num}.", xalign=1, yalign=0, width_chars=3,
+                                     css_classes=["sense-num", "gloss"]))
+                row.append(col)
+                p.append(row)
+        if e.etymology:
+            p.append(Gtk.Label(label="ETYMOLOGY", xalign=0, css_classes=["nearby-title"], margin_bottom=6))
+            p.append(self._label(e.etymology, ["example"]))
+        self._nearby(idx)
+
+    def _nearby(self, idx):
+        lo, hi = max(0, idx - 4), min(len(self.d) - 1, idx + 4)
+        prev = self.d.previews(lo, hi)
+        self.page.append(Gtk.Label(label="NEARBY IN THE DICTIONARY", xalign=0, css_classes=["nearby-title"],
+                                   margin_bottom=8))
+        lb = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
+        for i in range(lo, hi + 1):
+            pos, gloss = prev.get(i, ("", ""))
+            row = Adw.ActionRow(title=self.d.words[i], subtitle=f"{pos}  ·  {gloss}", use_markup=False,
+                                subtitle_lines=1, activatable=(i != idx))
+            if i == idx:
+                row.add_css_class("current-word")
+            else:
+                row.add_suffix(Gtk.Image(icon_name="go-next-symbolic", css_classes=["dim-label"]))
+                row.connect("activated", lambda _r, i=i: self.goto(i))
+            lb.append(row)
+        self.page.append(lb)
+
+    def show_shortcuts(self, *_):
+        d = Adw.AlertDialog(heading="Keyboard Shortcuts", body=(
+            "Type anywhere\tSearch\nEnter\tOpen word or conjugated form\n↑ ↓  (in search)\tPrevious / next word\n"
+            "Ctrl+F\tFocus search\nAlt+←  Alt+→\tBack / forward\nCtrl+↑  Ctrl+↓\tPrevious / next word\n"
+            "Ctrl+R\tRandom word\nCtrl+Q\tQuit"))
+        d.add_response("ok", "Close")
+        d.present(self)
+
+
+class LexiconApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.d = None
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        css = Gtk.CssProvider()
+        css.load_from_path(str(BASE / "style.css"))
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        for name, cb in (("about", self.about), ("quit", lambda *_: self.quit())):
+            a = Gio.SimpleAction.new(name, None)
+            a.connect("activate", cb)
+            self.add_action(a)
+        for act, keys in {"app.quit": ["<Ctrl>q"], "win.focus-search": ["<Ctrl>f", "<Ctrl>l"],
+                          "win.back": ["<Alt>Left"], "win.forward": ["<Alt>Right"],
+                          "win.prev": ["<Ctrl>Up"], "win.next": ["<Ctrl>Down"],
+                          "win.random": ["<Ctrl>r"]}.items():
+            self.set_accels_for_action(act, keys)
+
+    def do_activate(self):
+        win = self.props.active_window
+        if not win:
+            if self.d is None:
+                self.d = Dictionary(find_db())
+            win = LexiconWindow(self, self.d)
+        win.present()
+
+    def about(self, *_):
+        a = Adw.AboutDialog(application_name="Lexicon", application_icon=APP_ID, version=__version__,
+                            developer_name="Lexicon", license_type=Gtk.License.MIT_X11,
+                            comments="A fast, fully offline French → English dictionary.\n\nDefinitions from English Wiktionary "
+                                     "(via kaikki.org), licensed CC BY-SA 4.0.")
+        a.present(self.props.active_window)
+
+
+def main():
+    return LexiconApp().run(sys.argv)

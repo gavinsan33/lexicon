@@ -1,0 +1,13 @@
+.headword { font-family: "Source Serif 4", "Noto Serif", "DejaVu Serif", serif; font-size: 42px; font-weight: 700; }
+.eyebrow { font-size: 11px; letter-spacing: 1.5px; text-transform: uppercase; opacity: .55; font-weight: 700; }
+.pos { font-family: "Source Serif 4", "Noto Serif", "DejaVu Serif", serif; font-style: italic; font-size: 17px; color: @accent_color; margin-top: 18px; }
+.sense-num { opacity: .5; font-weight: 700; font-feature-settings: "tnum"; }
+.gloss { font-size: 15px; }
+.example { opacity: .7; font-size: 14px; }
+.meta { font-size: 13px; }
+.meta-dim { opacity: .55; }
+.nearby-title { font-weight: 700; font-size: 13px; opacity: .7; margin-top: 28px; }
+row.current-word { background: alpha(@accent_bg_color, .14); }
+row.current-word .title { font-weight: 800; }
+.index-row { padding: 6px 14px; }
+.pos-sub { opacity: .6; font-size: 13px; }

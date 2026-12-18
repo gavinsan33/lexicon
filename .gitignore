@@ -1,0 +1,4 @@
+data/lexicon.db
+__pycache__/
+*.pyc
+*.jsonl
