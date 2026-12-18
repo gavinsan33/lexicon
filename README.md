@@ -5,6 +5,8 @@ built from English Wiktionary.
 
 - Alphabetical index sidebar that opens at your word, like a printed dictionary
 - "Nearby in the dictionary" list under every entry (4 words before / after)
+- Filter the whole dictionary by part of speech (nouns, verbs, adjectives, proper nouns, …): the index, search,
+  prev/next, random word and the nearby list all respect it
 - Instant search-as-you-type; accent-insensitive (`etre` → être); typo suggestions
 - Conjugations and inflections resolve to their base word: `allait` → *aller*, `chevaux` → *cheval*
 - IPA, gender/plural, usage tags, bilingual example sentences, synonyms, etymology

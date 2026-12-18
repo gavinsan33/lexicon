@@ -64,6 +64,39 @@ class Entry:
         return out
 
 
+class View:
+    """An alphabetical slice of the dictionary: every entry, or only those that have
+    a given part of speech. `ids` are entry ids in ascending (= alphabetical) order."""
+
+    def __init__(self, d: "Dictionary", ids: list[int], pos: str | None):
+        self.d, self.ids, self.pos = d, ids, pos
+        full = pos is None
+        self.keys = d.keys if full else [d.keys[i] for i in ids]
+        self.words = d.words if full else [d.words[i] for i in ids]
+
+    def __len__(self) -> int:
+        return len(self.ids)
+
+    def pos_of(self, entry_id: int) -> int | None:
+        """Row of `entry_id` in this view, or None if it isn't part of it."""
+        i = bisect.bisect_left(self.ids, entry_id)
+        return i if i < len(self.ids) and self.ids[i] == entry_id else None
+
+    def near(self, entry_id: int) -> int:
+        """Row where `entry_id` would be filed (clamped)."""
+        return min(bisect.bisect_left(self.ids, entry_id), len(self.ids) - 1)
+
+    def prefix_pos(self, query: str) -> int:
+        return min(bisect.bisect_left(self.keys, normalize(query)), len(self.keys) - 1)
+
+    def has_prefix(self, query: str, row: int) -> bool:
+        k = normalize(query)
+        return bool(k) and self.keys[row].startswith(k)
+
+    def letter_pos(self, letter: str) -> int:
+        return min(bisect.bisect_left(self.keys, letter.lower()), len(self.keys) - 1)
+
+
 class Dictionary:
     def __init__(self, path: str):
         self.con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
@@ -76,18 +109,25 @@ class Dictionary:
         self._forms: dict[str, tuple[int, str]] = {
             f: (i, n) for f, i, n in self.con.execute("SELECT form, entry_id, note FROM forms")}
 
+        by_pos: dict[str, list[int]] = {}
+        for eid, pos in self.con.execute("SELECT DISTINCT entry_id, pos FROM senses ORDER BY entry_id"):
+            by_pos.setdefault(pos, []).append(eid)
+        self._pos_ids = by_pos
+        # parts of speech worth a filter entry, most common first
+        self.parts_of_speech: list[tuple[str, int]] = sorted(
+            ((p, len(v)) for p, v in by_pos.items() if len(v) >= 5), key=lambda t: -t[1])
+        self._views: dict[str | None, View] = {}
+
     def __len__(self) -> int:
         return len(self.words)
 
+    def view(self, pos: str | None = None) -> View:
+        if pos not in self._views:
+            ids = list(range(len(self.words))) if pos is None else self._pos_ids[pos]
+            self._views[pos] = View(self, ids, pos)
+        return self._views[pos]
+
     # ---- locating words -------------------------------------------------
-    def prefix_index(self, query: str) -> int:
-        """Position where `query` would be filed alphabetically (clamped)."""
-        return min(bisect.bisect_left(self.keys, normalize(query)), len(self.keys) - 1)
-
-    def has_prefix(self, query: str, i: int) -> bool:
-        k = normalize(query)
-        return bool(k) and self.keys[i].startswith(k)
-
     def exact(self, query: str) -> int | None:
         q = clean(query)
         if q in self._lower:
@@ -118,9 +158,6 @@ class Dictionary:
         close = difflib.get_close_matches(k, list(keys), n=n, cutoff=0.6)
         return [keys[c] for c in close]
 
-    def letter_index(self, letter: str) -> int:
-        return min(bisect.bisect_left(self.keys, letter.lower()), len(self.keys) - 1)
-
     # ---- content --------------------------------------------------------
     def entry(self, index: int) -> Entry:
         rows = self.con.execute(
@@ -133,9 +170,13 @@ class Dictionary:
         etym = self.con.execute("SELECT etym FROM entries WHERE id=?", (index,)).fetchone()[0]
         return Entry(index, self.words[index], etym or "", senses)
 
-    def previews(self, lo: int, hi: int) -> dict[int, tuple[str, str]]:
-        """First definition for each entry in [lo, hi]."""
-        rows = self.con.execute(
-            "SELECT entry_id, pos, gloss, MIN(rowid) FROM senses "
-            "WHERE entry_id BETWEEN ? AND ? GROUP BY entry_id", (lo, hi)).fetchall()
+    def previews(self, ids: list[int], pos: str | None = None) -> dict[int, tuple[str, str]]:
+        """First definition (of the given part of speech, if any) for each entry id."""
+        q = ",".join("?" * len(ids))
+        sql = f"SELECT entry_id, pos, gloss, MIN(rowid) FROM senses WHERE entry_id IN ({q})"
+        args = list(ids)
+        if pos:
+            sql += " AND pos=?"
+            args.append(pos)
+        rows = self.con.execute(sql + " GROUP BY entry_id", args).fetchall()
         return {r[0]: (r[1], r[2]) for r in rows}

@@ -55,6 +55,12 @@ class IndexModel(GObject.GObject, Gio.ListModel):
         return Gtk.StringObject.new(self.words[i]) if 0 <= i < len(self.words) else None
 
 
+def plural(pos):
+    """'noun' -> 'Nouns', 'prepositional phrase' -> 'Prepositional phrases'."""
+    w = pos + ("es" if pos.endswith(("x", "s")) else "s")
+    return w[0].upper() + w[1:]
+
+
 def esc(s):
     return GLib.markup_escape_text(s)
 
@@ -72,6 +78,9 @@ class LexiconWindow(Adw.ApplicationWindow):
         self.hist, self.hpos, self.cur, self._busy, self._row_h = [], -1, None, False, 0
         st = self._load_state()
         self.set_default_size(st.get("w", 1000), st.get("h", 700))
+        known = [p for p, _ in d.parts_of_speech]
+        self.pos_filter = st.get("pos") if st.get("pos") in known else None
+        self.view = d.view(self.pos_filter)
 
         # ---- sidebar: search + alphabetical index
         self.search = Gtk.SearchEntry(placeholder_text="Search French words", hexpand=True)
@@ -84,11 +93,20 @@ class LexiconWindow(Adw.ApplicationWindow):
 
         az = Gtk.MenuButton(icon_name="view-list-symbolic", tooltip_text="Jump to letter",
                             popover=self._letter_popover())
-        bar = Gtk.Box(spacing=6, margin_start=12, margin_end=12, margin_top=6, margin_bottom=8)
-        bar.append(self.search)
-        bar.append(az)
+        row = Gtk.Box(spacing=6)
+        row.append(self.search)
+        row.append(az)
+        self._pos_options = [None] + known
+        labels = ["All parts of speech"] + [f"{plural(p)}  ·  {n:,}" for p, n in d.parts_of_speech]
+        self.pos_drop = Gtk.DropDown(model=Gtk.StringList.new(labels), tooltip_text="Filter by part of speech",
+                                     selected=self._pos_options.index(self.pos_filter))
+        self.pos_drop.connect("notify::selected", self.on_filter)
+        bar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=12, margin_end=12,
+                      margin_top=6, margin_bottom=8)
+        bar.append(row)
+        bar.append(self.pos_drop)
 
-        self.model = IndexModel(d.words)
+        self.model = IndexModel(self.view.words)
         self.selection = Gtk.SingleSelection(model=self.model, autoselect=False, can_unselect=True)
         self.selection.set_selected(NONE)
         self.selection.connect("notify::selected", self.on_selected)
@@ -102,7 +120,9 @@ class LexiconWindow(Adw.ApplicationWindow):
 
         side = Adw.ToolbarView()
         sh = Adw.HeaderBar()
-        sh.set_title_widget(Adw.WindowTitle(title="Lexicon", subtitle="French → English"))
+        self.side_title = Adw.WindowTitle(title="Lexicon", subtitle="French → English")
+        sh.set_title_widget(self.side_title)
+        self._update_subtitle()
         side.add_top_bar(sh)
         side.add_top_bar(bar)
         side.set_content(self.index_scroll)
@@ -143,7 +163,7 @@ class LexiconWindow(Adw.ApplicationWindow):
 
         for name, cb in [("back", self.back), ("forward", self.forward),
                          ("prev", lambda *_: self.step(-1)), ("next", lambda *_: self.step(1)),
-                         ("random", lambda *_: self.goto(random.randrange(len(d)))),
+                         ("random", lambda *_: self.goto(random.choice(self.view.ids))),
                          ("focus-search", lambda *_: (self.split.set_show_content(False),
                                                       self.search.grab_focus())),
                          ("shortcuts", self.show_shortcuts)]:
@@ -169,17 +189,18 @@ class LexiconWindow(Adw.ApplicationWindow):
 
     def on_close(self, *_):
         STATE.parent.mkdir(parents=True, exist_ok=True)
-        STATE.write_text(json.dumps({"w": self.get_width(), "h": self.get_height(), "last": self.cur}))
+        STATE.write_text(json.dumps({"w": self.get_width(), "h": self.get_height(), "last": self.cur, "pos": self.pos_filter}))
         return False
 
     # ---- navigation
     def goto(self, idx, push=True, note=None, center=True):
         idx = max(0, min(idx, len(self.d) - 1))
+        row = self.view.pos_of(idx)  # None when the word isn't in the filtered index
         self._busy = True
-        self.selection.set_selected(idx)
+        self.selection.set_selected(NONE if row is None else row)
         self._busy = False
         if center:
-            self.center(idx)
+            self.center(self.view.near(idx) if row is None else row)
         self.cur = idx
         self.show_entry(idx, note)
         if push and (self.hpos < 0 or self.hist[self.hpos] != idx):
@@ -188,12 +209,11 @@ class LexiconWindow(Adw.ApplicationWindow):
             self.hpos = len(self.hist) - 1
         self._update_nav()
         self.split.set_show_content(True)
-
-    def center(self, idx):
-        """Put `idx` in the middle of the index column, like a dictionary falling open.
+    def center(self, row):
+        """Put index row `row` in the middle of the index column, like a dictionary falling open.
         Rows have a fixed height, so the scroll offset is computed exactly and applied
         directly (re-applied a few times while GTK finishes laying the list out)."""
-        self._center_target = idx
+        self._center_target = row
         if self._center_src:
             GLib.source_remove(self._center_src)
         self._center_tries = 0
@@ -212,10 +232,14 @@ class LexiconWindow(Adw.ApplicationWindow):
             self._center_src = 0
         return False
 
-    def step(self, delta):
-        if self.cur is not None:
-            self.goto(self.cur + delta)
-
+    def step(self, delta, push=True):
+        """Move `delta` words through the (filtered) index."""
+        if self.cur is None:
+            return
+        row = self.view.pos_of(self.cur)
+        if row is None:  # current word is outside the filter: step from where it would be filed
+            row = self.view.near(self.cur) + (-1 if delta > 0 else 0)
+        self.goto(self.view.ids[max(0, min(row + delta, len(self.view) - 1))], push=push)
     def back(self, *_):
         if self.hpos > 0:
             self.hpos -= 1
@@ -227,15 +251,14 @@ class LexiconWindow(Adw.ApplicationWindow):
             self.goto(self.hist[self.hpos], push=False)
 
     def _update_nav(self):
+        c, ids = self.cur, self.view.ids
         for n, ok in [("back", self.hpos > 0), ("forward", self.hpos < len(self.hist) - 1),
-                      ("prev", bool(self.cur)), ("next", self.cur is not None and self.cur < len(self.d) - 1)]:
+                      ("prev", c is not None and ids[0] < c), ("next", c is not None and ids[-1] > c)]:
             self.lookup_action(n).set_enabled(ok)
-
     def on_selected(self, sel, _p):
         if self._busy or sel.get_selected() == NONE:
             return
-        self.goto(sel.get_selected())
-
+        self.goto(self.view.ids[sel.get_selected()])
     # ---- searching
     def on_search_changed(self, entry):
         q = entry.get_text().strip()
@@ -243,19 +266,18 @@ class LexiconWindow(Adw.ApplicationWindow):
             return
         self._committed = None
         hit = self.d.lookup(q)
-        i = hit[0] if hit else None
-        if i is None:
-            i = self.d.prefix_index(q)
-            if not self.d.has_prefix(q, i):
-                self._busy = True
-                self.selection.set_selected(NONE)
-                self._busy = False
-                self.center(i)
-                self.cur = None
-                self.show_missing(q)
-                return
-        self.goto(i, push=False, note=hit[1] if hit else None)
-
+        if hit:
+            return self.goto(hit[0], push=False, note=hit[1])
+        row = self.view.prefix_pos(q)
+        if not self.view.has_prefix(q, row):
+            self._busy = True
+            self.selection.set_selected(NONE)
+            self._busy = False
+            self.center(row)
+            self.cur = None
+            self._update_nav()
+            return self.show_missing(q)
+        self.goto(self.view.ids[row], push=False)
     def on_activate(self, entry):
         q = entry.get_text().strip()
         if not q:
@@ -265,30 +287,46 @@ class LexiconWindow(Adw.ApplicationWindow):
         if r:
             self.goto(r[0], note=r[1])
         else:
-            i = self.d.prefix_index(q)
-            if self.d.has_prefix(q, i):
-                self.goto(i)
+            row = self.view.prefix_pos(q)
+            if self.view.has_prefix(q, row):
+                self.goto(self.view.ids[row])
             else:
                 self.show_missing(q)
         entry.select_region(0, -1)
-
     def on_search_key(self, _c, keyval, _kc, state):
         moves = {Gdk.KEY_Down: 1, Gdk.KEY_Up: -1, Gdk.KEY_Page_Down: 12, Gdk.KEY_Page_Up: -12}
-        if keyval in moves:
-            if self.cur is None:
-                self.cur = self.d.prefix_index(self.search.get_text())
-                self.goto(self.cur, push=False)
-            else:
-                self.goto(self.cur + moves[keyval], push=False)
-            return True
-        return False
+        if keyval not in moves:
+            return False
+        if self.cur is None:
+            self.goto(self.view.ids[self.view.prefix_pos(self.search.get_text())], push=False)
+        else:
+            self.step(moves[keyval], push=False)
+        return True
 
+    def on_filter(self, drop, _p):
+        pos = self._pos_options[drop.get_selected()]
+        if pos == self.pos_filter:
+            return
+        self.pos_filter, self.view = pos, self.d.view(pos)
+        self._busy = True
+        self.selection.set_model(IndexModel(self.view.words))
+        self._busy = False
+        self._update_subtitle()
+        if self.cur is not None:
+            self.goto(self.cur, push=False)  # re-select, re-centre and re-render under the new filter
+        else:
+            self.center(0)
+            self._update_nav()
+
+    def _update_subtitle(self):
+        self.side_title.set_subtitle("French → English" if not self.pos_filter
+                                     else f"{plural(self.pos_filter)} · {len(self.view):,}")
     def _letter_popover(self):
         grid = Gtk.Grid(row_spacing=4, column_spacing=4, margin_top=8, margin_bottom=8,
                         margin_start=8, margin_end=8)
         for n, ch in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
             b = Gtk.Button(label=ch, css_classes=["flat"])
-            b.connect("clicked", lambda _b, c=ch: (pop.popdown(), self.goto(self.d.letter_index(c))))
+            b.connect("clicked", lambda _b, c=ch: (pop.popdown(), self.goto(self.view.ids[self.view.letter_pos(c)])))
             grid.attach(b, n % 6, n // 6, 1, 1)
         pop = Gtk.Popover(child=grid)
         return pop
@@ -344,8 +382,10 @@ class LexiconWindow(Adw.ApplicationWindow):
         e = self.d.entry(idx)
         self._clear()
         p = self.page
-        p.append(Gtk.Label(label=f"{e.word[0].upper()} · entry {idx + 1:,} of {len(self.d):,}",
-                           xalign=0, css_classes=["eyebrow"]))
+        row = self.view.pos_of(idx)
+        where = (f"entry {idx + 1:,} of {len(self.d):,}" if not self.pos_filter or row is None
+                 else f"{row + 1:,} of {len(self.view):,} {plural(self.pos_filter).lower()}")
+        p.append(Gtk.Label(label=f"{e.word[0].upper()} · {where}", xalign=0, css_classes=["eyebrow"]))
         p.append(self._label(e.word, ["headword"]))
         if note:
             p.append(Gtk.Label(label=note, xalign=0, wrap=True, css_classes=["dim-label"], margin_top=4))
@@ -360,7 +400,10 @@ class LexiconWindow(Adw.ApplicationWindow):
                 btn.connect("clicked", lambda b, u=url: self.play_audio(u, b))
                 fb.append(btn)
             p.append(fb)
-        for pos, senses in e.groups():
+        groups = e.groups()
+        if self.pos_filter:  # lead with the part of speech being filtered
+            groups.sort(key=lambda g: g[0] != self.pos_filter)
+        for pos, senses in groups:
             hd = Gtk.Box(spacing=10, margin_top=18, margin_bottom=6)
             hd.append(Gtk.Label(label=pos, xalign=0, css_classes=["pos"]))
             first = senses[0]
@@ -391,23 +434,28 @@ class LexiconWindow(Adw.ApplicationWindow):
         self._nearby(idx)
 
     def _nearby(self, idx):
-        lo, hi = max(0, idx - 4), min(len(self.d) - 1, idx + 4)
-        prev = self.d.previews(lo, hi)
-        self.page.append(Gtk.Label(label="NEARBY IN THE DICTIONARY", xalign=0, css_classes=["nearby-title"],
-                                   margin_bottom=8))
+        row = self.view.pos_of(idx)
+        base = self.view.near(idx) if row is None else row
+        ids = self.view.ids[max(0, base - 4):base + 5]
+        if row is None:
+            ids = sorted(set(ids) | {idx})
+        prev = self.d.previews(ids, self.pos_filter)
+        if idx not in prev:
+            prev.update(self.d.previews([idx]))
+        title = "NEARBY IN THE DICTIONARY" if not self.pos_filter else f"NEARBY · {plural(self.pos_filter).upper()}"
+        self.page.append(Gtk.Label(label=title, xalign=0, css_classes=["nearby-title"], margin_bottom=8))
         lb = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
-        for i in range(lo, hi + 1):
+        for i in ids:
             pos, gloss = prev.get(i, ("", ""))
-            row = Adw.ActionRow(title=self.d.words[i], subtitle=f"{pos}  ·  {gloss}", use_markup=False,
-                                subtitle_lines=1, activatable=(i != idx))
+            r = Adw.ActionRow(title=self.d.words[i], subtitle=f"{pos}  ·  {gloss}", use_markup=False,
+                              subtitle_lines=1, activatable=(i != idx))
             if i == idx:
-                row.add_css_class("current-word")
+                r.add_css_class("current-word")
             else:
-                row.add_suffix(Gtk.Image(icon_name="go-next-symbolic", css_classes=["dim-label"]))
-                row.connect("activated", lambda _r, i=i: self.goto(i))
-            lb.append(row)
+                r.add_suffix(Gtk.Image(icon_name="go-next-symbolic", css_classes=["dim-label"]))
+                r.connect("activated", lambda _r, i=i: self.goto(i))
+            lb.append(r)
         self.page.append(lb)
-
     # ---- pronunciation audio (the only online feature; clips are cached afterwards)
     def toast(self, msg):
         self.toasts.add_toast(Adw.Toast.new(msg))
