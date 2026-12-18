@@ -325,6 +325,16 @@ class LexiconWindow(Adw.ApplicationWindow):
             self.step(moves[keyval], push=False)
         return True
 
+    def _set_index(self):
+        """Point the sidebar at the current view. A fresh selection model is used on purpose:
+        SingleSelection.set_model() calls our Python get_item() for every row (~0.9 s for 90k
+        words), whereas a new selection handed to the ListView is lazy and costs ~25 ms."""
+        self.selection = Gtk.SingleSelection(model=IndexModel(self.view.words), autoselect=False,
+                                             can_unselect=True)
+        self.selection.set_selected(NONE)
+        self.selection.connect("notify::selected", self.on_selected)
+        self.index_view.set_model(self.selection)
+
     def _filter_labels(self):
         return ["All parts of speech"] + [f"{plural(p)}  ·  {n:,}" for p, n in self.d.parts_of_speech]
 
@@ -339,9 +349,7 @@ class LexiconWindow(Adw.ApplicationWindow):
             self.lang_toggle.handler_block_by_func(self.on_lang_toggle)
             self.lang_toggle.set_active_name(lang)
             self.lang_toggle.handler_unblock_by_func(self.on_lang_toggle)
-        self._busy = True
-        self.selection.set_model(IndexModel(self.view.words))
-        self._busy = False
+        self._set_index()
         self._pos_options = [None] + [p for p, _ in self.d.parts_of_speech]
         self.pos_drop.handler_block_by_func(self.on_filter)
         self.pos_drop.set_model(Gtk.StringList.new(self._filter_labels()))
@@ -375,9 +383,7 @@ class LexiconWindow(Adw.ApplicationWindow):
         if pos == self.pos_filter:
             return
         self.pos_filter, self.view = pos, self.d.view(pos)
-        self._busy = True
-        self.selection.set_model(IndexModel(self.view.words))
-        self._busy = False
+        self._set_index()
         self._update_subtitle()
         if self.cur is not None:
             self.goto(self.cur, push=False)  # re-select, re-centre and re-render under the new filter
