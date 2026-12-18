@@ -258,7 +258,8 @@ class LexiconWindow(Adw.ApplicationWindow):
     def on_selected(self, sel, _p):
         if self._busy or sel.get_selected() == NONE:
             return
-        self.goto(self.view.ids[sel.get_selected()])
+        # clicked a row that is already on screen: don't move the list under the cursor
+        self.goto(self.view.ids[sel.get_selected()], center=False)
     # ---- searching
     def on_search_changed(self, entry):
         q = entry.get_text().strip()
