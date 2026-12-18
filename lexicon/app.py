@@ -90,7 +90,6 @@ class LexiconWindow(Adw.ApplicationWindow):
 
         # ---- sidebar: search + alphabetical index
         self.search = Gtk.SearchEntry(placeholder_text=f"Search {LANGS[self.lang][0]} words", hexpand=True)
-        self.search.set_key_capture_widget(self)
         self.search.connect("search-changed", self.on_search_changed)
         self.search.connect("activate", self.on_activate)
         kc = Gtk.EventControllerKey()
@@ -190,6 +189,11 @@ class LexiconWindow(Adw.ApplicationWindow):
             a.connect("activate", cb)
             self.add_action(a)
         self.connect("close-request", self.on_close)
+        # type-anywhere: route typing / Backspace to the search box whatever has focus
+        self._winkeys = Gtk.EventControllerKey()
+        self._winkeys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        self._winkeys.connect("key-pressed", self.on_window_key)
+        self.add_controller(self._winkeys)
 
         last = st.get("last")
         if isinstance(last, int) and 0 <= last < len(d):
@@ -386,6 +390,39 @@ class LexiconWindow(Adw.ApplicationWindow):
         r = self.d.lookup(word)
         if r:
             self.goto(r[0], note=r[1])
+
+    def on_window_key(self, ctrl, keyval, _keycode, state):
+        """Typing and Backspace always reach the search box, even when it isn't focused."""
+        if state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK |
+                    Gdk.ModifierType.SUPER_MASK | Gdk.ModifierType.META_MASK):
+            return False  # shortcuts
+        focus = self.get_focus()
+        if isinstance(focus, Gtk.Editable):
+            return False  # already typing into a text field
+        text = self.search.get_text()
+        sel = self.search.get_selection_bounds()  # () when nothing is selected
+        ch = chr(Gdk.keyval_to_unicode(keyval)) if Gdk.keyval_to_unicode(keyval) else ""
+
+        if keyval == Gdk.KEY_BackSpace:
+            if sel:
+                new, pos = text[:sel[0]] + text[sel[1]:], sel[0]
+            else:
+                new, pos = text[:-1], max(0, len(text) - 1)
+        elif ch.isprintable() and ch and not (ch == " " and not text):
+            # a leading space is left alone so Space still activates a focused button
+            new, pos = (text[:sel[0]] + ch + text[sel[1]:], sel[0] + 1) if sel else (text + ch, len(text) + 1)
+        elif 0xFE50 <= keyval <= 0xFE8F or keyval == Gdk.KEY_Multi_key:
+            # dead keys / Compose (é, ç on a French layout): let the text field's input method handle it
+            self.search.get_delegate().grab_focus_without_selecting()
+            self.search.set_position(-1)
+            return ctrl.forward(self.search.get_delegate())
+        else:
+            return False
+
+        self.search.get_delegate().grab_focus_without_selecting()
+        self.search.set_text(new)
+        self.search.set_position(pos)
+        return True
 
     def clear_search(self, *_):
         """Empty the search box and put the cursor in it (the entry on screen is left as is)."""

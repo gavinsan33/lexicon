@@ -33,7 +33,7 @@ everyday words, but it is not a hand-written translation dictionary: long-tail w
 (e.g. `beautiful` does not list *beau*), and irregular English forms (`went`, `mice`) are not recognised.
 
 ## Shortcuts
-Type anywhere to search · ↑/↓ in search: prev/next word · Ctrl+F focus search ·
+Type anywhere (incl. Backspace) to search · ↑/↓ in search: prev/next word · Ctrl+F focus search ·
 Alt+←/→ history · Ctrl+↑/↓ prev/next word · Ctrl+R random · Ctrl+Tab swap direction · Ctrl+⌫ clear search · Ctrl+Q quit
 
 ## License
