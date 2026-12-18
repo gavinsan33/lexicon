@@ -26,15 +26,19 @@ AUDIO_CACHE = Path(GLib.get_user_cache_dir()) / "lexicon" / "audio"
 USER_AGENT = "Lexicon-dictionary/1.0 (offline dictionary app)"
 
 
-def find_db() -> str:
-    cands = [os.environ.get("LEXICON_DB"), BASE.parent / "data" / "lexicon.db",
-             Path.home() / ".local/share/lexicon/data/lexicon.db", "/usr/share/lexicon/lexicon.db"]
+def find_db(name: str = "lexicon.db", required: bool = True) -> str | None:
+    cands = [os.environ.get("LEXICON_DB") if name == "lexicon.db" else None, BASE.parent / "data" / name,
+             Path.home() / ".local/share/lexicon/data" / name, Path("/usr/share/lexicon") / name]
     for c in cands:
         if c and Path(c).exists():
             return str(c)
-    sys.exit("lexicon.db not found. Run tools/build_db.py first.")
+    if required:
+        sys.exit(f"{name} not found. Run tools/build_db.py first.")
+    return None
 
 
+# language code -> (language name, direction label)
+LANGS = {"fr": ("French", "French → English"), "en": ("English", "English → French")}
 STATE = Path(GLib.get_user_state_dir()) / "lexicon" / "state.json"
 
 
@@ -71,19 +75,21 @@ def links(words):
 
 
 class LexiconWindow(Adw.ApplicationWindow):
-    def __init__(self, app, d: Dictionary):
+    def __init__(self, app, dicts: dict[str, Dictionary]):
         super().__init__(application=app, title="Lexicon")
-        self.d = d
+        self.dicts = dicts
         self._committed = None
         self.hist, self.hpos, self.cur, self._busy, self._row_h = [], -1, None, False, 0
         st = self._load_state()
         self.set_default_size(st.get("w", 1000), st.get("h", 700))
+        self.lang = st.get("lang") if st.get("lang") in dicts else "fr"
+        self.d = d = dicts[self.lang]
         known = [p for p, _ in d.parts_of_speech]
         self.pos_filter = st.get("pos") if st.get("pos") in known else None
         self.view = d.view(self.pos_filter)
 
         # ---- sidebar: search + alphabetical index
-        self.search = Gtk.SearchEntry(placeholder_text="Search French words", hexpand=True)
+        self.search = Gtk.SearchEntry(placeholder_text=f"Search {LANGS[self.lang][0]} words", hexpand=True)
         self.search.set_key_capture_widget(self)
         self.search.connect("search-changed", self.on_search_changed)
         self.search.connect("activate", self.on_activate)
@@ -97,12 +103,21 @@ class LexiconWindow(Adw.ApplicationWindow):
         row.append(self.search)
         row.append(az)
         self._pos_options = [None] + known
-        labels = ["All parts of speech"] + [f"{plural(p)}  ·  {n:,}" for p, n in d.parts_of_speech]
-        self.pos_drop = Gtk.DropDown(model=Gtk.StringList.new(labels), tooltip_text="Filter by part of speech",
+        self.pos_drop = Gtk.DropDown(model=Gtk.StringList.new(self._filter_labels()),
+                                     tooltip_text="Filter by part of speech",
                                      selected=self._pos_options.index(self.pos_filter))
         self.pos_drop.connect("notify::selected", self.on_filter)
         bar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=12, margin_end=12,
                       margin_top=6, margin_bottom=8)
+        if len(dicts) > 1:
+            self.lang_toggle = Adw.ToggleGroup(homogeneous=True, tooltip_text="Translation direction (Ctrl+T)")
+            for code, label in (("fr", "FR → EN"), ("en", "EN → FR")):
+                self.lang_toggle.add(Adw.Toggle(name=code, label=label))
+            self.lang_toggle.set_active_name(self.lang)
+            self.lang_toggle.connect("notify::active-name", self.on_lang_toggle)
+            bar.append(self.lang_toggle)
+        else:
+            self.lang_toggle = None
         bar.append(row)
         bar.append(self.pos_drop)
 
@@ -120,7 +135,7 @@ class LexiconWindow(Adw.ApplicationWindow):
 
         side = Adw.ToolbarView()
         sh = Adw.HeaderBar()
-        self.side_title = Adw.WindowTitle(title="Lexicon", subtitle="French → English")
+        self.side_title = Adw.WindowTitle(title="Lexicon", subtitle=LANGS[self.lang][1])
         sh.set_title_widget(self.side_title)
         self._update_subtitle()
         side.add_top_bar(sh)
@@ -166,6 +181,8 @@ class LexiconWindow(Adw.ApplicationWindow):
                          ("random", lambda *_: self.goto(random.choice(self.view.ids))),
                          ("focus-search", lambda *_: (self.split.set_show_content(False),
                                                       self.search.grab_focus())),
+                         ("swap", lambda *_: self.lang_toggle and self.lang_toggle.set_active_name(
+                             "en" if self.lang == "fr" else "fr")),
                          ("shortcuts", self.show_shortcuts)]:
             a = Gio.SimpleAction.new(name, None)
             a.connect("activate", cb)
@@ -189,7 +206,8 @@ class LexiconWindow(Adw.ApplicationWindow):
 
     def on_close(self, *_):
         STATE.parent.mkdir(parents=True, exist_ok=True)
-        STATE.write_text(json.dumps({"w": self.get_width(), "h": self.get_height(), "last": self.cur, "pos": self.pos_filter}))
+        STATE.write_text(json.dumps({"w": self.get_width(), "h": self.get_height(), "last": self.cur, "pos": self.pos_filter,
+                                     "lang": self.lang}))
         return False
 
     # ---- navigation
@@ -203,9 +221,9 @@ class LexiconWindow(Adw.ApplicationWindow):
             self.center(self.view.near(idx) if row is None else row)
         self.cur = idx
         self.show_entry(idx, note)
-        if push and (self.hpos < 0 or self.hist[self.hpos] != idx):
+        if push and (self.hpos < 0 or self.hist[self.hpos] != (self.lang, idx)):
             del self.hist[self.hpos + 1:]
-            self.hist.append(idx)
+            self.hist.append((self.lang, idx))
             self.hpos = len(self.hist) - 1
         self._update_nav()
         self.split.set_show_content(True)
@@ -243,13 +261,16 @@ class LexiconWindow(Adw.ApplicationWindow):
     def back(self, *_):
         if self.hpos > 0:
             self.hpos -= 1
-            self.goto(self.hist[self.hpos], push=False)
-
+            self._go_hist()
     def forward(self, *_):
         if self.hpos < len(self.hist) - 1:
             self.hpos += 1
-            self.goto(self.hist[self.hpos], push=False)
+            self._go_hist()
 
+    def _go_hist(self):
+        lang, idx = self.hist[self.hpos]
+        self.set_lang(lang)
+        self.goto(idx, push=False)
     def _update_nav(self):
         c, ids = self.cur, self.view.ids
         for n, ok in [("back", self.hpos > 0), ("forward", self.hpos < len(self.hist) - 1),
@@ -304,6 +325,51 @@ class LexiconWindow(Adw.ApplicationWindow):
             self.step(moves[keyval], push=False)
         return True
 
+    def _filter_labels(self):
+        return ["All parts of speech"] + [f"{plural(p)}  ·  {n:,}" for p, n in self.d.parts_of_speech]
+
+    def set_lang(self, lang):
+        """Switch dictionary direction (fr = French → English, en = English → French)."""
+        if lang == self.lang:
+            return
+        self.lang, self.d = lang, self.dicts[lang]
+        self.pos_filter, self.view = None, self.d.view(None)
+        self.cur = None
+        if self.lang_toggle and self.lang_toggle.get_active_name() != lang:
+            self.lang_toggle.handler_block_by_func(self.on_lang_toggle)
+            self.lang_toggle.set_active_name(lang)
+            self.lang_toggle.handler_unblock_by_func(self.on_lang_toggle)
+        self._busy = True
+        self.selection.set_model(IndexModel(self.view.words))
+        self._busy = False
+        self._pos_options = [None] + [p for p, _ in self.d.parts_of_speech]
+        self.pos_drop.handler_block_by_func(self.on_filter)
+        self.pos_drop.set_model(Gtk.StringList.new(self._filter_labels()))
+        self.pos_drop.set_selected(0)
+        self.pos_drop.handler_unblock_by_func(self.on_filter)
+        self.search.set_placeholder_text(f"Search {LANGS[lang][0]} words")
+        self._update_subtitle()
+        self.center(0)
+        self._update_nav()
+
+    def on_lang_toggle(self, group, _p):
+        lang = group.get_active_name()
+        if not lang or lang == self.lang:
+            return
+        self.set_lang(lang)
+        if self.search.get_text().strip():  # carry the typed word across: "horse" -> cheval
+            self._committed = None
+            self.on_activate(self.search)
+        else:
+            self.show_welcome()
+
+    def open_word(self, lang, word):
+        """Open `word` in the given direction's dictionary (used by cross-dictionary links)."""
+        self.set_lang(lang)
+        r = self.d.lookup(word)
+        if r:
+            self.goto(r[0], note=r[1])
+
     def on_filter(self, drop, _p):
         pos = self._pos_options[drop.get_selected()]
         if pos == self.pos_filter:
@@ -320,7 +386,7 @@ class LexiconWindow(Adw.ApplicationWindow):
             self._update_nav()
 
     def _update_subtitle(self):
-        self.side_title.set_subtitle("French → English" if not self.pos_filter
+        self.side_title.set_subtitle(LANGS[self.lang][1] if not self.pos_filter
                                      else f"{plural(self.pos_filter)} · {len(self.view):,}")
     def _letter_popover(self):
         grid = Gtk.Grid(row_spacing=4, column_spacing=4, margin_top=8, margin_bottom=8,
@@ -341,7 +407,7 @@ class LexiconWindow(Adw.ApplicationWindow):
     def show_welcome(self):
         self._clear()
         sp = Adw.StatusPage(icon_name="accessories-dictionary-symbolic", title="Lexicon",
-                            description=f"French → English · {len(self.d):,} words, fully offline.\nStart typing to search.")
+                            description=f"{LANGS[self.lang][1]} · {len(self.d):,} words, fully offline.\nStart typing to search.")
         b = Gtk.Button(label="Random Word", halign=Gtk.Align.CENTER, css_classes=["pill", "suggested-action"],
                        action_name="win.random")
         sp.set_child(b)
@@ -365,13 +431,14 @@ class LexiconWindow(Adw.ApplicationWindow):
 
     def on_link(self, _label, uri):
         if uri.startswith("w:"):
-            w = urllib.parse.unquote(uri[2:])
-            r = self.d.lookup(w)
+            r = self.d.lookup(urllib.parse.unquote(uri[2:]))
             if r:
                 self.goto(r[0], note=r[1])
             return True
+        if uri.startswith("fr:"):  # a French translation in an English entry -> its French entry
+            self.open_word("fr", urllib.parse.unquote(uri[3:]))
+            return True
         return False
-
     def _label(self, text, classes=(), markup=False, **kw):
         l = Gtk.Label(wrap=True, wrap_mode=2, xalign=0, selectable=True, css_classes=list(classes), **kw)
         (l.set_markup if markup else l.set_label)(text)
@@ -415,15 +482,24 @@ class LexiconWindow(Adw.ApplicationWindow):
             p.append(hd)
             for s in senses:
                 col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True)
-                tags = f'<i><span alpha="60%">({esc(", ".join(s.tags))})</span></i> ' if s.tags else ""
-                col.append(self._label(tags + esc(s.gloss), ["gloss"], markup=True))
-                for fr, en in s.examples:
-                    col.append(self._label(f"<i>{esc(fr)}</i>" + (f'\n<span alpha="60%">{esc(en)}</span>' if en else ""),
-                                           ["example"], markup=True))
-                for title, ws in (("synonyms", s.synonyms), ("antonyms", s.antonyms)):
-                    if ws:
-                        col.append(self._label(f'<span alpha="55%">{title}</span>  {links(ws)}',
-                                               ["meta"], markup=True))
+                if self.lang == "en":
+                    gender = f' <span alpha="55%">{esc(s.gender)}</span>' if s.gender else ""
+                    pron = f' <span alpha="55%">{esc(s.pron)}</span>' if s.pron else ""
+                    col.append(self._label(f'<a href="fr:{urllib.parse.quote(s.gloss)}" title="Open {esc(s.gloss)}">'
+                                           f'<big><b>{esc(s.gloss)}</b></big></a>{gender}{pron}',
+                                           ["gloss"], markup=True))
+                    if s.ctx:
+                        col.append(self._label(esc(s.ctx), ["example"], markup=True))
+                else:
+                    tags = f'<i><span alpha="60%">({esc(", ".join(s.tags))})</span></i> ' if s.tags else ""
+                    col.append(self._label(tags + esc(s.gloss), ["gloss"], markup=True))
+                    for fr, en in s.examples:
+                        col.append(self._label(f"<i>{esc(fr)}</i>" + (f'\n<span alpha="60%">{esc(en)}</span>' if en else ""),
+                                               ["example"], markup=True))
+                    for title, ws in (("synonyms", s.synonyms), ("antonyms", s.antonyms)):
+                        if ws:
+                            col.append(self._label(f'<span alpha="55%">{title}</span>  {links(ws)}',
+                                                   ["meta"], markup=True))
                 row = Gtk.Box(spacing=10, margin_bottom=12, valign=Gtk.Align.START)
                 row.append(Gtk.Label(label=f"{s.num}.", xalign=1, yalign=0, width_chars=3,
                                      css_classes=["sense-num", "gloss"]))
@@ -503,7 +579,7 @@ class LexiconWindow(Adw.ApplicationWindow):
         d = Adw.AlertDialog(heading="Keyboard Shortcuts", body=(
             "Type anywhere\tSearch\nEnter\tOpen word or conjugated form\n↑ ↓  (in search)\tPrevious / next word\n"
             "Ctrl+F\tFocus search\nAlt+←  Alt+→\tBack / forward\nCtrl+↑  Ctrl+↓\tPrevious / next word\n"
-            "Ctrl+R\tRandom word\nCtrl+Q\tQuit"))
+            "Ctrl+R\tRandom word\nCtrl+T\tSwap direction (FR↔EN)\nCtrl+Q\tQuit"))
         d.add_response("ok", "Close")
         d.present(self)
 
@@ -526,21 +602,24 @@ class LexiconApp(Adw.Application):
         for act, keys in {"app.quit": ["<Ctrl>q"], "win.focus-search": ["<Ctrl>f", "<Ctrl>l"],
                           "win.back": ["<Alt>Left"], "win.forward": ["<Alt>Right"],
                           "win.prev": ["<Ctrl>Up"], "win.next": ["<Ctrl>Down"],
-                          "win.random": ["<Ctrl>r"]}.items():
+                          "win.random": ["<Ctrl>r"], "win.swap": ["<Ctrl>t"]}.items():
             self.set_accels_for_action(act, keys)
 
     def do_activate(self):
         win = self.props.active_window
         if not win:
             if self.d is None:
-                self.d = Dictionary(find_db())
+                self.d = {"fr": Dictionary(find_db())}
+                en = find_db("lexicon_en.db", required=False)
+                if en:
+                    self.d["en"] = Dictionary(en)
             win = LexiconWindow(self, self.d)
         win.present()
 
     def about(self, *_):
         a = Adw.AboutDialog(application_name="Lexicon", application_icon=APP_ID, version=__version__,
                             developer_name="Lexicon", license_type=Gtk.License.MIT_X11,
-                            comments="A fast, fully offline French → English dictionary.\n\nDefinitions from English Wiktionary "
+                            comments="A fast, fully offline French ↔ English dictionary.\n\nDefinitions from English Wiktionary "
                                      "(via kaikki.org), licensed CC BY-SA 4.0.")
         a.present(self.props.active_window)
 

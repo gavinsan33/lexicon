@@ -36,6 +36,9 @@ class Sense:
     head: str = ""   # e.g. "cheval m (plural chevaux)" — on the first sense of a part of speech
     ipa: str = ""
     audio: list[list[str]] = field(default_factory=list)  # [commons path, label]
+    gender: str = ""   # English -> French only: "m", "f", ...
+    ctx: str = ""      # English -> French only: the French word's own definition, for disambiguation
+    pron: str = ""     # English -> French only: IPA of the French word
 
 
 @dataclass
@@ -62,6 +65,12 @@ class Entry:
                 out.append((s.pos, []))
             out[-1][1].append(s)
         return out
+
+
+# Suffix rules (WordNet "morphy") for reducing English inflections to a base word.
+_RULES = [("s", ""), ("ses", "s"), ("xes", "x"), ("zes", "z"), ("ches", "ch"), ("shes", "sh"),
+          ("men", "man"), ("ies", "y"), ("ves", "f"), ("ves", "fe"), ("es", "e"), ("es", ""),
+          ("ed", "e"), ("ed", ""), ("ing", "e"), ("ing", ""), ("er", ""), ("est", ""), ("er", "e"), ("est", "e")]
 
 
 class View:
@@ -117,6 +126,8 @@ class Dictionary:
         self.parts_of_speech: list[tuple[str, int]] = sorted(
             ((p, len(v)) for p, v in by_pos.items() if len(v) >= 5), key=lambda t: -t[1])
         self._views: dict[str | None, View] = {}
+        meta = dict(self.con.execute("SELECT k, v FROM meta"))
+        self.morphy = meta.get("morphy") == "1"   # English dictionary: strip -s/-ed/-ing...
 
     def __len__(self) -> int:
         return len(self.words)
@@ -146,6 +157,16 @@ class Dictionary:
         f = self._forms.get(clean(query).replace(" ", "-")) or self._forms.get(clean(query))
         if f:
             return f[0], f"“{query.strip()}” — {f[1]}"
+        if self.morphy:
+            q = clean(query)
+            for suf, rep in _RULES:
+                if q.endswith(suf) and len(q) > len(suf) + 1:
+                    stem = q[: len(q) - len(suf)]
+                    # "stopped" -> stopp -> stop
+                    for cand in (stem + rep, stem[:-1] if not rep and stem[-1] == stem[-2:-1] else None):
+                        if cand and cand in self._lower:
+                            i = self._lower[cand]
+                            return i, f"“{query.strip()}” is a form of {self.words[i]}"
         return None
 
     def suggest(self, query: str, n: int = 8) -> list[int]:
@@ -166,7 +187,8 @@ class Dictionary:
         for pos, num, gloss, data in rows:
             d = json.loads(data)
             senses.append(Sense(pos, num, gloss, d.get("tags", []), d.get("ex", []), d.get("syn", []),
-                                d.get("ant", []), d.get("head", ""), d.get("ipa", ""), d.get("audio", [])))
+                                d.get("ant", []), d.get("head", ""), d.get("ipa", ""), d.get("audio", []),
+                                d.get("g", ""), d.get("ctx", ""), d.get("pron", "")))
         etym = self.con.execute("SELECT etym FROM entries WHERE id=?", (index,)).fetchone()[0]
         return Entry(index, self.words[index], etym or "", senses)
 
