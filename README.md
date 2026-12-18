@@ -3,7 +3,7 @@
 A fast, fully offline **French ⇄ English** dictionary for GNOME / Fedora (GTK4 + libadwaita),
 built from English Wiktionary.
 
-- **FR → EN and EN → FR** with a toggle in the sidebar (Ctrl+T); French translations link back into the French entries
+- **FR → EN and EN → FR** with a toggle in the sidebar (Ctrl+Tab); French translations link back into the French entries
 - Alphabetical index sidebar that opens at your word, like a printed dictionary
 - "Nearby in the dictionary" list under every entry (4 words before / after)
 - Filter the whole dictionary by part of speech (nouns, verbs, adjectives, proper nouns, …): the index, search,
@@ -34,7 +34,7 @@ everyday words, but it is not a hand-written translation dictionary: long-tail w
 
 ## Shortcuts
 Type anywhere to search · ↑/↓ in search: prev/next word · Ctrl+F focus search ·
-Alt+←/→ history · Ctrl+↑/↓ prev/next word · Ctrl+R random · Ctrl+T swap direction · Ctrl+Q quit
+Alt+←/→ history · Ctrl+↑/↓ prev/next word · Ctrl+R random · Ctrl+Tab swap direction · Ctrl+⌫ clear search · Ctrl+Q quit
 
 ## License
 Code: MIT. Dictionary data: CC BY-SA 4.0 from Wiktionary — see `NOTICE.md`.

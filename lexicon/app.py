@@ -94,6 +94,7 @@ class LexiconWindow(Adw.ApplicationWindow):
         self.search.connect("search-changed", self.on_search_changed)
         self.search.connect("activate", self.on_activate)
         kc = Gtk.EventControllerKey()
+        kc.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)  # beat the text field's own Ctrl+⌫ / Ctrl+Tab
         kc.connect("key-pressed", self.on_search_key)
         self.search.add_controller(kc)
 
@@ -110,7 +111,7 @@ class LexiconWindow(Adw.ApplicationWindow):
         bar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=12, margin_end=12,
                       margin_top=6, margin_bottom=8)
         if len(dicts) > 1:
-            self.lang_toggle = Adw.ToggleGroup(homogeneous=True, tooltip_text="Translation direction (Ctrl+T)")
+            self.lang_toggle = Adw.ToggleGroup(homogeneous=True, tooltip_text="Translation direction (Ctrl+Tab)")
             for code, label in (("fr", "FR → EN"), ("en", "EN → FR")):
                 self.lang_toggle.add(Adw.Toggle(name=code, label=label))
             self.lang_toggle.set_active_name(self.lang)
@@ -181,6 +182,7 @@ class LexiconWindow(Adw.ApplicationWindow):
                          ("random", lambda *_: self.goto(random.choice(self.view.ids))),
                          ("focus-search", lambda *_: (self.split.set_show_content(False),
                                                       self.search.grab_focus())),
+                         ("clear-search", self.clear_search),
                          ("swap", lambda *_: self.lang_toggle and self.lang_toggle.set_active_name(
                              "en" if self.lang == "fr" else "fr")),
                          ("shortcuts", self.show_shortcuts)]:
@@ -316,6 +318,13 @@ class LexiconWindow(Adw.ApplicationWindow):
                 self.show_missing(q)
         entry.select_region(0, -1)
     def on_search_key(self, _c, keyval, _kc, state):
+        if state & Gdk.ModifierType.CONTROL_MASK:
+            if keyval == Gdk.KEY_BackSpace:
+                self.clear_search()
+                return True
+            if keyval in (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab):
+                self.activate_action("win.swap", None)
+                return True
         moves = {Gdk.KEY_Down: 1, Gdk.KEY_Up: -1, Gdk.KEY_Page_Down: 12, Gdk.KEY_Page_Up: -12}
         if keyval not in moves:
             return False
@@ -377,6 +386,12 @@ class LexiconWindow(Adw.ApplicationWindow):
         r = self.d.lookup(word)
         if r:
             self.goto(r[0], note=r[1])
+
+    def clear_search(self, *_):
+        """Empty the search box and put the cursor in it (the entry on screen is left as is)."""
+        self._committed = None
+        self.search.set_text("")
+        self.search.grab_focus()
 
     def on_filter(self, drop, _p):
         pos = self._pos_options[drop.get_selected()]
@@ -584,8 +599,8 @@ class LexiconWindow(Adw.ApplicationWindow):
     def show_shortcuts(self, *_):
         d = Adw.AlertDialog(heading="Keyboard Shortcuts", body=(
             "Type anywhere\tSearch\nEnter\tOpen word or conjugated form\n↑ ↓  (in search)\tPrevious / next word\n"
-            "Ctrl+F\tFocus search\nAlt+←  Alt+→\tBack / forward\nCtrl+↑  Ctrl+↓\tPrevious / next word\n"
-            "Ctrl+R\tRandom word\nCtrl+T\tSwap direction (FR↔EN)\nCtrl+Q\tQuit"))
+            "Ctrl+F\tFocus search\nCtrl+⌫\tClear search\nAlt+←  Alt+→\tBack / forward\nCtrl+↑  Ctrl+↓\tPrevious / next word\n"
+            "Ctrl+R\tRandom word\nCtrl+Tab  Ctrl+T\tSwap direction (FR↔EN)\nCtrl+Q\tQuit"))
         d.add_response("ok", "Close")
         d.present(self)
 
@@ -608,7 +623,8 @@ class LexiconApp(Adw.Application):
         for act, keys in {"app.quit": ["<Ctrl>q"], "win.focus-search": ["<Ctrl>f", "<Ctrl>l"],
                           "win.back": ["<Alt>Left"], "win.forward": ["<Alt>Right"],
                           "win.prev": ["<Ctrl>Up"], "win.next": ["<Ctrl>Down"],
-                          "win.random": ["<Ctrl>r"], "win.swap": ["<Ctrl>t"]}.items():
+                          "win.random": ["<Ctrl>r"], "win.swap": ["<Ctrl>t", "<Ctrl>Tab", "<Ctrl><Shift>Tab"],
+                          "win.clear-search": ["<Ctrl>BackSpace"]}.items():
             self.set_accels_for_action(act, keys)
 
     def do_activate(self):
